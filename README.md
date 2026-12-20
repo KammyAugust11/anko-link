@@ -41,7 +41,18 @@ PC上のデスクトップ自動化などのローカルMCPサーバを駆動す
 
 ## 状態
 
-設計フェーズ。実装は Stage 0 プローブの合格後に開始します。
+Stage 0 プローブ実装済み（`probes/`）。文字コンソール
+（チェックサム検証・冪等性・ページング・ハッシュチェーン監査ログ）と
+紛らわしい文字を含むテストデータ生成100件、unittest 27件付き。
+
+```
+cd probes
+python3 -m unittest test_console -v
+python3 probe_gen.py   # probe_requests.jsonl を生成
+python3 console.py     # 対話的にREQ/SHOWコマンドを試す
+```
+
+次の関門は、エージェントが実画面で要求を書き応答を正確に読めるかの実測です。
 
 ## ライセンス
 

@@ -24,8 +24,11 @@ IDは短い連番＋種別プレフィックス（REQ/RSP/ERR/APR）。
 要求書式（1行、短く）：
 
 ```
-REQ 0043 TOOL=read_file ARGS={"path":"C:\\x.txt"} CKSUM=7B1D
+REQ 43 TOOL=read_file ARGS='{"path":"C:\\x.txt"}' CKSUM=7B1D
 ```
+
+ARGSはシングルクオートで囲む（shlex分割前提。JSON内のダブルクオートを
+そのまま運ぶため）。Stage 0実装（probes/console.py）はこの書式。
 
 - CKSUMはARGS文字列に対する簡易チェックサム。不一致は即
   `ERR CKSUM-MISMATCH seq=0043` を返し、エージェントは再送する。
