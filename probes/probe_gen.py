@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import random
+import shlex
 import zlib
 from typing import Any
 
@@ -46,11 +47,11 @@ LONG_PATH_SEGMENTS = [
     "Data", "Reports", "Backup", "Temp", "Nested", "DeepLevel", "FinalDest",
 ]
 JSON_SPECIAL_SNIPPETS = [
-    'line1\\nline2',             # 改行エスケープ
+    'line1\\nline2',             # 改行エスケープ風の文字列（バックスラッシュ + n。実際の改行ではない）
     'a "quoted" word',           # ダブルクオート
     'back\\\\slash',             # バックスラッシュ
     'tab\\there',                 # タブ
-    'unicode\\u00e9caf\\u00e9',  # unicodeエスケープ (café)
+    'unicode\\u00e9caf\\u00e9',  # unicodeエスケープ風の文字列（バックスラッシュ + u00e9。実際の é ではない）
     'emoji_placeholder_U+1F600', # 絵文字は実際には使わずプレースホルダ表記
 ]
 
@@ -99,6 +100,17 @@ CASE_GENERATORS = [
 TOOLS = ["echo", "read_file_mock"]
 
 
+def build_req_line(seq: int, tool: str, args_str: str, cksum: str) -> str:
+    """console.py にそのまま渡せる REQ コマンド行を組み立てる。
+
+    console.py 側は shlex.split で1行をトークン化するため、ARGS のJSONは
+    シングルクオートで囲んで1トークンにする（JSON内のダブルクオートを
+    そのまま運べる）。shlex.quote を使うので、値にアポストロフィ（'）が
+    含まれていても壊れない。
+    """
+    return f"REQ {seq} TOOL={tool} ARGS={shlex.quote(args_str)} CKSUM={cksum}"
+
+
 def generate_cases(n: int = 100, seed: int = 42) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     cases = []
@@ -110,12 +122,7 @@ def generate_cases(n: int = 100, seed: int = 42) -> list[dict[str, Any]]:
         args_str = json.dumps(args, ensure_ascii=False, sort_keys=True)
         cksum = crc32_hex4(args_str)
 
-        req_line = f'REQ {seq} TOOL={tool} ARGS={args_str!r} CKSUM={cksum}'
-        # console.py 側は shlex.split で1行をトークン化するため、
-        # ARGS=<json> はダブルクオートで囲む必要がある（shlex準拠）。
-        # json.dumps の出力はダブルクオートを使うので、全体をシングルクオートで
-        # 囲うと shlex 上1トークンとして安全に渡せる。
-        req_line = f"REQ {seq} TOOL={tool} ARGS='{args_str}' CKSUM={cksum}"
+        req_line = build_req_line(seq, tool, args_str, cksum)
 
         cases.append({
             "seq": seq,

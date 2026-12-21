@@ -24,7 +24,7 @@ IDは短い連番＋種別プレフィックス（REQ/RSP/ERR/APR）。
 要求書式（1行、短く）：
 
 ```
-REQ 43 TOOL=read_file ARGS='{"path":"C:\\x.txt"}' CKSUM=7B1D
+REQ 43 TOOL=read_file_mock ARGS='{"path":"C:\\x.txt"}' CKSUM=A163
 ```
 
 ARGSはシングルクオートで囲む（shlex分割前提。JSON内のダブルクオートを
@@ -37,8 +37,31 @@ ARGSはシングルクオートで囲む（shlex分割前提。JSON内のダブ�
 - seqは単調増加。直前に読んだseqより進んでいることを確認してから処理する。
 - 全文は `SHOW rsp_0042.log PAGE 1` で固定行数ページング。
   各ページにページ番号・総ページ数・ページ単体チェックサムを付ける。
-- エラーは列挙型コードで固定（ERR-TIMEOUT / ERR-DENIED /
-  ERR-CKSUM / ERR-UNKNOWN-TOOL 等）。自由文にしない。
+- エラーは `ERR <コード>` の列挙型コードで固定（ERR TIMEOUT / ERR DENIED /
+  ERR CKSUM-MISMATCH / ERR UNKNOWN-TOOL 等）。コードは自由文にしない。
+
+### Stage 0実装（probes/console.py）での扱い
+
+- ツールはモックの `echo` と `read_file_mock` のみ。
+- seq とページ番号は半角数字1〜4桁（1〜9999）だけを受け付ける。
+  全角数字、`4_3`、符号付き、範囲外は `ERR MALFORMED-REQ` /
+  `ERR MALFORMED-SHOW`（別の番号として黙って通さない）。
+- REQ のキーは TOOL / ARGS / CKSUM のみ。未知のキーや同じキーの重複は
+  `ERR MALFORMED-REQ`。
+- 同じseq・同じ内容（TOOLとARGS）の再送は、再実行せず同じ応答を返す。
+  同じseqで内容が違う場合は `ERR SEQ-CONFLICT`（古い応答を成功として返さない）。
+- エラー時は画面の LAST-REQ / LAST-RESP もエラー内容に書き換える
+  （直前の `RSP-xxxx ok` を残さない）。
+- 全文表示は `SHOW <seq> PAGE <n>`（例: `SHOW 42 PAGE 1`）。
+- エラーコード: PARSE-ERROR / UNKNOWN-COMMAND / MALFORMED-REQ /
+  CKSUM-MISMATCH / BAD-JSON / SEQ-CONFLICT / UNKNOWN-TOOL /
+  MALFORMED-SHOW / UNKNOWN-SEQ / PAGE-OUT-OF-RANGE。
+  デバッグ用に `detail=...`（最大60桁）が付くことがあるが、判定には使わない。
+- 画面の各欄は表示桁数で固定（全角は2桁として数える）。長い値は末尾を
+  `...` で切り、制御文字は `?` に置き換える。
+- 未実装: ヘッダの seq 表示、FULL-LOG 行、短縮コマンド。
+- CKSUM が守るのは ARGS のみ。seq や TOOL 名の打ち間違いは CKSUM では
+  検出できない（Stage 1でCKSUMの対象を広げるかは未決）。
 
 ## キュープロトコル（B案）
 

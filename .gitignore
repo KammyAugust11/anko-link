@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 target/
 *.log
+# probes/ の実行時に生成されるファイル（監査ログには要求内容が残る）
+audit_log.jsonl
+probe_requests.jsonl

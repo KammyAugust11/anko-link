@@ -43,7 +43,7 @@ PC上のデスクトップ自動化などのローカルMCPサーバを駆動す
 
 Stage 0 プローブ実装済み（`probes/`）。文字コンソール
 （チェックサム検証・冪等性・ページング・ハッシュチェーン監査ログ）と
-紛らわしい文字を含むテストデータ生成100件、unittest 27件付き。
+紛らわしい文字を含むテストデータ生成100件、unittest 53件付き。
 
 ```
 cd probes
@@ -51,6 +51,12 @@ python3 -m unittest test_console -v
 python3 probe_gen.py   # probe_requests.jsonl を生成
 python3 console.py     # 対話的にREQ/SHOWコマンドを試す
 ```
+
+Windowsでは `python3` の代わりに `python`（または `py`）を使います。
+`probe_requests.jsonl` と `audit_log.jsonl` は実行した場所に作られ、
+Git管理の対象外です。`audit_log.jsonl` が壊れている／書き換えられている
+場合、コンソールは `ERR AUDIT-LOG-CORRUPT` を出して起動しません
+（ファイルを別名で退避してから起動し直します）。
 
 次の関門は、エージェントが実画面で要求を書き応答を正確に読めるかの実測です。
 

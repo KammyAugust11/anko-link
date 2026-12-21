@@ -10,6 +10,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -66,7 +69,12 @@ class ConsoleTestBase(unittest.TestCase):
     def _make_req_line(self, seq: int, tool: str, args: dict) -> str:
         args_str = json.dumps(args, ensure_ascii=False, sort_keys=True)
         cksum = console_mod.crc32_hex4(args_str)
-        return f"REQ {seq} TOOL={tool} ARGS='{args_str}' CKSUM={cksum}"
+        return f"REQ {seq} TOOL={tool} ARGS={shlex.quote(args_str)} CKSUM={cksum}"
+
+    def _screen_lines(self) -> list:
+        """直近に描画された画面（枠で囲まれた9行）を返す。"""
+        box = [ln for ln in self.buf.getvalue().splitlines() if ln[:1] in ("+", "|")]
+        return box[-9:]
 
 
 class TestReqHandling(ConsoleTestBase):
@@ -89,7 +97,7 @@ class TestReqHandling(ConsoleTestBase):
         line = f"REQ 3 TOOL=echo ARGS='{args_str}' CKSUM={bad_cksum}"
         result = self.console.handle_line(line)
         self.assertIn("ERR CKSUM-MISMATCH", result)
-        self.assertIn("seq=3", result)
+        self.assertIn("seq=0003", result)
         self.assertNotIn(3, self.console.state.seen_seqs)
 
     def test_unknown_tool(self):
@@ -110,6 +118,117 @@ class TestReqHandling(ConsoleTestBase):
     def test_unknown_command(self):
         result = self.console.handle_line("FOO BAR")
         self.assertIn("ERR UNKNOWN-COMMAND", result)
+
+
+class TestStrictParsing(ConsoleTestBase):
+    """打ち間違い・読み間違いが「別の正しい要求」として黙って通らないこと。"""
+
+    def test_seq_rejects_non_ascii_digits_and_odd_forms(self):
+        # int() なら通ってしまう形（全角数字、アンダースコア、符号）と範囲外
+        for bad in ["４３", "4_4", "+45", "-5", "0", "12345", "4.0", "0x10"]:
+            with self.subTest(seq=bad):
+                line = self._make_req_line(bad, "echo", {"v": 1})
+                result = self.console.handle_line(line)
+                self.assertIn("ERR MALFORMED-REQ", result)
+        self.assertEqual(self.console.state.seen_seqs, set())
+
+    def test_seq_accepts_one_to_four_ascii_digits(self):
+        for good, expected in [("1", 1), ("0043", 43), ("9999", 9999)]:
+            with self.subTest(seq=good):
+                result = self.console.handle_line(self._make_req_line(good, "echo", {"v": 1}))
+                self.assertTrue(result.startswith(f"RSP-{expected:04d} ok"))
+
+    def test_show_rejects_non_ascii_digits(self):
+        self.console.handle_line(self._make_req_line(43, "echo", {"v": 1}))
+        self.assertIn("ERR MALFORMED-SHOW", self.console.handle_line("SHOW ４３ PAGE 1"))
+        self.assertIn("ERR MALFORMED-SHOW", self.console.handle_line("SHOW 43 PAGE １"))
+        self.assertIn("ERR MALFORMED-SHOW", self.console.handle_line("SHOW 43 PAGE 1_0"))
+
+    def test_duplicate_key_rejected(self):
+        args_str = '{"v": 1}'
+        cksum = console_mod.crc32_hex4(args_str)
+        line = f"REQ 7 TOOL=read_file_mock TOOL=echo ARGS='{args_str}' CKSUM={cksum}"
+        result = self.console.handle_line(line)
+        self.assertIn("ERR MALFORMED-REQ", result)
+        self.assertIn("duplicate key", result)
+        self.assertNotIn(7, self.console.state.seen_seqs)
+
+    def test_unknown_key_rejected(self):
+        args_str = '{"v": 1}'
+        cksum = console_mod.crc32_hex4(args_str)
+        line = f"REQ 8 TOOL=echo ARGS='{args_str}' CKSUM={cksum} RISK=LOW"
+        result = self.console.handle_line(line)
+        self.assertIn("ERR MALFORMED-REQ", result)
+        self.assertIn("unknown key", result)
+        self.assertNotIn(8, self.console.state.seen_seqs)
+
+    def test_non_ascii_command_lookalike_rejected(self):
+        # "ſ".upper() == "S" なので、素朴な upper() 比較だと SHOW として通ってしまう
+        result = self.console.handle_line("ſhow 1 PAGE 1")
+        self.assertIn("ERR UNKNOWN-COMMAND", result)
+
+    def test_deeply_nested_json_is_error_not_crash(self):
+        args_str = '{"a":' + "[" * 100000 + "]" * 100000 + "}"
+        cksum = console_mod.crc32_hex4(args_str)
+        result = self.console.handle_line(f"REQ 9 TOOL=echo ARGS='{args_str}' CKSUM={cksum}")
+        self.assertIn("ERR BAD-JSON", result)
+        self.assertNotIn(9, self.console.state.seen_seqs)
+
+    def test_lone_surrogate_is_error_not_crash(self):
+        args_str = '{"t": "\\ud800"}'  # JSONのエスケープとしての孤立サロゲート
+        cksum = console_mod.crc32_hex4(args_str)
+        result = self.console.handle_line(f"REQ 12 TOOL=echo ARGS='{args_str}' CKSUM={cksum}")
+        self.assertIn("ERR BAD-JSON", result)
+        self.assertNotIn(12, self.console.state.seen_seqs)
+
+
+class TestScreenLayout(ConsoleTestBase):
+    """固定幅・固定位置の画面が崩れないこと、エラー後に古い成功表示が残らないこと。"""
+
+    WIDTH = 63
+
+    def _assert_box_is_fixed_width(self):
+        lines = self._screen_lines()
+        self.assertEqual(len(lines), 9)
+        for ln in lines:
+            self.assertEqual(console_mod.display_width(ln), self.WIDTH, msg=repr(ln))
+            self.assertIn(ln[-1], "+|")
+
+    def test_initial_screen_is_fixed_width(self):
+        self.console.render()
+        self._assert_box_is_fixed_width()
+
+    def test_fullwidth_summary_keeps_box_aligned(self):
+        self.console.handle_line(self._make_req_line(1, "echo", {"label": "ABC123-ＡＢＣ１２３"}))
+        self._assert_box_is_fixed_width()
+
+    def test_long_values_are_truncated_not_overflowing(self):
+        self.console.handle_line(self._make_req_line(2, "echo", {"label": "ＡＢＣ" * 40}))
+        self._assert_box_is_fixed_width()
+        self.console.handle_line("X" * 300)  # 長いエラー表示
+        self._assert_box_is_fixed_width()
+
+    def test_control_characters_do_not_reach_the_box(self):
+        self.console.state.last_summary = "a\tb\x1b[2Jc\u202ed\x9b"
+        self.console.render()
+        self._assert_box_is_fixed_width()
+        summary_line = self._screen_lines()[5]
+        self.assertIn("a?b?[2Jc?d?", summary_line)
+
+    def test_error_replaces_previous_ok_on_screen(self):
+        self.console.handle_line(self._make_req_line(70, "echo", {"v": 1}))
+        result = self.console.handle_line("REQ 71 TOOL=echo ARGS='{}' CKSUM=0000")
+        self.assertEqual(result, "ERR CKSUM-MISMATCH seq=0071")
+        screen = "\n".join(self._screen_lines())
+        self.assertIn("STATUS: ERROR", screen)
+        self.assertIn("LAST-RESP : ERR CKSUM-MISMATCH seq=0071", screen)
+        self.assertNotIn("RSP-0070 ok", screen)
+        self._assert_box_is_fixed_width()
+
+    def test_error_detail_is_bounded(self):
+        result = self.console.handle_line("Y" * 500)
+        self.assertIn("ERR UNKNOWN-COMMAND", result)
+        self.assertLess(len(result), 120)
 
 
 class TestIdempotency(ConsoleTestBase):
@@ -136,6 +255,35 @@ class TestIdempotency(ConsoleTestBase):
             self.assertEqual(call_count["n"], 1)
         finally:
             console_mod.TOOLS["echo"] = original_echo
+
+
+    def test_same_seq_with_different_args_is_conflict(self):
+        first = self.console.handle_line(self._make_req_line(12, "echo", {"v": "first"}))
+        result = self.console.handle_line(self._make_req_line(12, "echo", {"v": "second"}))
+        self.assertIn("ERR SEQ-CONFLICT", result)
+        self.assertIn("seq=0012", result)
+        self.assertEqual(self.console.state.status, "ERROR")
+        # 最初の応答は書き換わらず、同じ内容の再送なら引き続き同じ応答が返る
+        self.assertIn("first", self.console.state.responses[12].full_text)
+        again = self.console.handle_line(self._make_req_line(12, "echo", {"v": "first"}))
+        self.assertEqual(again, first)
+
+    def test_same_seq_with_different_tool_is_conflict(self):
+        self.console.handle_line(self._make_req_line(13, "echo", {"path": "X:\\a.txt"}))
+        result = self.console.handle_line(
+            self._make_req_line(13, "read_file_mock", {"path": "X:\\a.txt"})
+        )
+        self.assertIn("ERR SEQ-CONFLICT", result)
+        self.assertEqual(self.console.state.responses[13].tool, "echo")
+
+    def test_same_request_with_different_json_spacing_is_replay(self):
+        # 同じ内容なら、JSONの空白の違いは再送として扱う
+        first = self.console.handle_line("REQ 14 TOOL=echo ARGS='{\"v\": 1}' CKSUM="
+                                         + console_mod.crc32_hex4('{"v": 1}'))
+        second = self.console.handle_line("REQ 14 TOOL=echo ARGS='{\"v\":1}' CKSUM="
+                                          + console_mod.crc32_hex4('{"v":1}'))
+        self.assertTrue(first.startswith("RSP-0014 ok"))
+        self.assertEqual(first, second)
 
 
 class TestShowPaging(ConsoleTestBase):
@@ -228,6 +376,89 @@ class TestAuditLogHashChain(ConsoleTestBase):
             self.assertEqual(entries[i]["prev_hash"], entries[i - 1]["entry_hash"])
 
 
+    def test_verify_audit_log_counts_entries(self):
+        self.console.handle_line(self._make_req_line(60, "echo", {"v": 1}))
+        self.console.handle_line(self._make_req_line(61, "echo", {"v": 2}))
+        count, last_hash = console_mod.verify_audit_log(self.audit_path)
+        self.assertEqual(count, 2)
+        self.assertEqual(len(last_hash), 16)
+
+    def test_verify_missing_log_is_empty_chain(self):
+        missing = os.path.join(self.tmpdir.name, "no_such_log.jsonl")
+        self.assertEqual(console_mod.verify_audit_log(missing), (0, console_mod.GENESIS_HASH))
+
+    def _rewrite_log(self, transform):
+        with open(self.audit_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        with open(self.audit_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(transform(lines)) + "\n")
+
+    def test_tampered_entry_is_detected_on_restart(self):
+        self.console.handle_line(self._make_req_line(62, "echo", {"v": 1}))
+        self.console.handle_line(self._make_req_line(63, "echo", {"v": 2}))
+        self._rewrite_log(lambda lines: [lines[0].replace('"v": 1', '"v": 999')] + lines[1:])
+        with self.assertRaises(console_mod.AuditLogError) as ctx:
+            console_mod.Console(audit_log_path=self.audit_path, out=io.StringIO())
+        self.assertIn("line 1", str(ctx.exception))
+
+    def test_deleted_entry_is_detected_on_restart(self):
+        for seq in (64, 65, 66):
+            self.console.handle_line(self._make_req_line(seq, "echo", {"v": seq}))
+        self._rewrite_log(lambda lines: [lines[0], lines[2]])
+        with self.assertRaises(console_mod.AuditLogError) as ctx:
+            console_mod.Console(audit_log_path=self.audit_path, out=io.StringIO())
+        self.assertIn("line 2", str(ctx.exception))
+
+    def test_truncated_last_line_is_reported_not_a_traceback(self):
+        self.console.handle_line(self._make_req_line(67, "echo", {"v": 1}))
+        with open(self.audit_path, "a", encoding="utf-8") as f:
+            f.write('{"event": "req_proc')  # 書き込み途中で切れた行
+        with self.assertRaises(console_mod.AuditLogError) as ctx:
+            console_mod.Console(audit_log_path=self.audit_path, out=io.StringIO())
+        self.assertIn("line 2", str(ctx.exception))
+
+
+class TestMainEntryPoint(unittest.TestCase):
+    """console.py をプロセスとして起動したときの挙動（パイプ入力、壊れたログ）。"""
+
+    CONSOLE_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "console.py")
+
+    def _run(self, cwd: str, stdin_bytes: bytes, encoding_env: str):
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = encoding_env  # Windowsのパイプ既定(cp932)を再現する
+        env.pop("PYTHONUTF8", None)
+        return subprocess.run(
+            [sys.executable, self.CONSOLE_PY], input=stdin_bytes, cwd=cwd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+
+    def test_utf8_piped_input_works_even_if_default_encoding_is_cp932(self):
+        args_str = json.dumps({"t": "é☃ＡＢＣ"}, ensure_ascii=False)
+        line = f"REQ 1 TOOL=echo ARGS='{args_str}' CKSUM={console_mod.crc32_hex4(args_str)}\nQUIT\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = self._run(tmpdir, line.encode("utf-8"), "cp932")
+        out = proc.stdout.decode("utf-8")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("RSP-0001 ok", out)
+        self.assertNotIn("Traceback", proc.stderr.decode("utf-8", "replace"))
+
+    def test_invalid_input_bytes_become_cksum_mismatch_not_crash(self):
+        line = b"REQ 1 TOOL=echo ARGS='{\"t\": \"\xff\xfe\"}' CKSUM=0000\nQUIT\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = self._run(tmpdir, line, "utf-8")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("ERR CKSUM-MISMATCH seq=0001", proc.stdout.decode("utf-8"))
+
+    def test_corrupt_audit_log_stops_startup_with_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "audit_log.jsonl"), "w", encoding="utf-8") as f:
+                f.write("this is not json\n")
+            proc = self._run(tmpdir, b"QUIT\n", "utf-8")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("ERR AUDIT-LOG-CORRUPT", proc.stdout.decode("utf-8"))
+        self.assertNotIn("Traceback", proc.stderr.decode("utf-8", "replace"))
+
+
 class TestProbeGen(unittest.TestCase):
     def test_generates_100_cases_by_default(self):
         cases = probe_gen.generate_cases(n=100, seed=1)
@@ -257,6 +488,18 @@ class TestProbeGen(unittest.TestCase):
                     result.startswith("RSP-"),
                     msg=f"unexpected result for seq={c['seq']}: {result}",
                 )
+
+    def test_req_line_survives_apostrophe_in_args(self):
+        """値にアポストロフィ（'）があってもREQ行が壊れないこと。"""
+        args_str = json.dumps({"text": "it's a 'quoted' word"}, ensure_ascii=False)
+        req_line = probe_gen.build_req_line(1, "echo", args_str, probe_gen.crc32_hex4(args_str))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cons = console_mod.Console(
+                audit_log_path=os.path.join(tmpdir, "audit_log.jsonl"), out=io.StringIO()
+            )
+            result = cons.handle_line(req_line)
+            self.assertTrue(result.startswith("RSP-0001 ok"), msg=result)
+            self.assertEqual(cons.state.responses[1].args, {"text": "it's a 'quoted' word"})
 
     def test_no_real_personal_info_markers(self):
         """生成データに典型的な個人情報・実アカウント名のプレースホルダが混入していないことの簡易チェック。"""
